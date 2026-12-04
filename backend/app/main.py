@@ -11,7 +11,7 @@ import uuid
 from contextlib import asynccontextmanager, contextmanager
 
 import httpx
-from fastapi import FastAPI, HTTPException, UploadFile, File, Request
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
 from fastapi.responses import FileResponse, Response, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -79,6 +79,10 @@ def init_db():
         for name, default in [('source_type', 'mp4'), ('youtube_video_id', ''), ('youtube_caption_id', ''), ('youtube_session_key', '')]:
             if name not in columns:
                 c.execute(f"ALTER TABLE videos ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
+        if 'processing_mode' not in columns:
+            c.execute("ALTER TABLE videos ADD COLUMN processing_mode TEXT NOT NULL DEFAULT 'media'")
+            # Existing YouTube jobs came exclusively from the captions API.
+            c.execute("UPDATE videos SET processing_mode='captions' WHERE source_type='youtube'")
         c.execute("UPDATE videos SET status='interrupted', error='Processing was interrupted when the app stopped. Please retry.' WHERE status IN ('queued','downloading','importing','extracting','transcribing','translating','interrupted')")
 
 
@@ -231,7 +235,7 @@ def process(ident, only_translation):
     audio = DATA / f"{ident}.wav"
     partial = DATA / f"{ident}.part"
     try:
-        if video['source_type'] == 'youtube':
+        if video['source_type'] == 'youtube' and video['processing_mode'] == 'captions':
             if not only_translation and not segments_for(ident):
                 status(ident, 'importing')
                 cues = yt.download_captions(video['youtube_session_key'], video['youtube_video_id'], video['youtube_caption_id'], MAX_SECONDS)
@@ -327,7 +331,7 @@ async def youtube_error(request: Request, exc: yt.YouTubeError):
 @app.get("/api/videos")
 def list_videos():
     with db() as c:
-        return [dict(r) for r in c.execute("SELECT id,name,duration,status,error,demo,translation_language,source_type,youtube_video_id FROM videos ORDER BY created_at DESC, rowid DESC")]
+        return [dict(r) for r in c.execute("SELECT id,name,duration,status,error,demo,translation_language,source_type,youtube_video_id,processing_mode FROM videos ORDER BY created_at DESC, rowid DESC")]
 
 
 @app.get("/api/config")
@@ -336,12 +340,13 @@ def config():
 
 
 @app.post("/api/videos", status_code=201)
-def upload(file: UploadFile = File(...)):
-    if not file.filename or not file.filename.lower().endswith(".mp4"):
-        raise HTTPException(400, "Choose an MP4 file.")
+def upload(file: UploadFile = File(...), youtube_url: str | None = Form(default=None, max_length=2048)):
     ident = uuid.uuid4().hex
     path = DATA / f"{ident}.mp4"
     try:
+        youtube_ident = yt.video_id(youtube_url) if youtube_url is not None else ''
+        if not file.filename or not file.filename.lower().endswith('.mp4'):
+            raise ValueError('Choose an MP4 source file. Subtitle files and other media formats are not supported.')
         size = 0
         with path.open("wb") as target:
             while chunk := file.file.read(1024 * 1024):
@@ -351,7 +356,7 @@ def upload(file: UploadFile = File(...)):
                 target.write(chunk)
         duration = probe(path)
         with db() as c:
-            c.execute("INSERT INTO videos(id,name,path,duration,status,translation_language) VALUES (?,?,?,?,'queued',?)", (ident, Path(file.filename.replace('\\', '/')).name, str(path), duration, DEFAULT_TRANSLATION_LANGUAGE))
+            c.execute("INSERT INTO videos(id,name,path,duration,status,translation_language,source_type,youtube_video_id) VALUES (?,?,?,?,'queued',?,?,?)", (ident, Path(file.filename.replace('\\', '/')).name, str(path), duration, DEFAULT_TRANSLATION_LANGUAGE, 'youtube' if youtube_ident else 'mp4', youtube_ident))
     except Exception as exc:
         path.unlink(missing_ok=True)
         if isinstance(exc, (ValueError, json.JSONDecodeError)):
@@ -365,19 +370,21 @@ def upload(file: UploadFile = File(...)):
 
 class LinkImport(BaseModel):
     url: str = Field(min_length=1, max_length=8192)
+    youtube_url: str | None = Field(default=None, min_length=1, max_length=2048)
 
 
 @app.post('/api/videos/import', status_code=202)
 def import_video(payload: LinkImport):
     # Only syntax/literal-IP checks here. DNS and network I/O run in the worker.
     try:
+        youtube_ident = yt.video_id(payload.youtube_url) if payload.youtube_url is not None else ''
         url = validate_url(payload.url.strip())
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     ident = uuid.uuid4().hex
     with db() as c:
-        c.execute("INSERT INTO videos(id,name,path,duration,status,translation_language,source_url) VALUES (?,?,?,0,'queued',?,?)",
-                  (ident, 'Imported video.mp4', str(DATA / f'{ident}.mp4'), DEFAULT_TRANSLATION_LANGUAGE, url))
+        c.execute("INSERT INTO videos(id,name,path,duration,status,translation_language,source_url,source_type,youtube_video_id) VALUES (?,?,?,0,'queued',?,?,?,?)",
+                  (ident, f'YouTube source {youtube_ident}' if youtube_ident else 'Imported video.mp4', str(DATA / f'{ident}.mp4'), DEFAULT_TRANSLATION_LANGUAGE, url, 'youtube' if youtube_ident else 'mp4', youtube_ident))
     tasks.put((ident, False))
     return {'id':ident, 'status':'queued'}
 
@@ -409,7 +416,7 @@ def retry(ident: str, request: Request, translation_only: bool = False):
     if translation_only and not segments_for(ident):
         raise HTTPException(409, "The transcript is not available yet.")
     key = None
-    if video['source_type'] == 'youtube' and not translation_only and not segments_for(ident):
+    if video['source_type'] == 'youtube' and video['processing_mode'] == 'captions' and not translation_only and not segments_for(ident):
         yt.check_origin(request.headers.get('origin'))
         key, item, _ = yt.session(request.cookies.get(yt.COOKIE))
         if not item['token']:

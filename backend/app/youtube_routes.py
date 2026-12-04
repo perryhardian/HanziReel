@@ -79,8 +79,8 @@ def create_router(db, enqueue):
         job = uuid.uuid4().hex
         with db() as c:
             c.execute("""INSERT INTO videos(id,name,path,duration,status,translation_language,
-                source_type,youtube_video_id,youtube_caption_id,youtube_session_key)
-                VALUES (?,?,'',0,'queued','en','youtube',?,?,?)""",
+                source_type,youtube_video_id,youtube_caption_id,youtube_session_key,processing_mode)
+                VALUES (?,?,'',0,'queued','en','youtube',?,?,?,'captions')""",
                 (job, f'YouTube video {ident}', ident, payload.caption_id, key))
         enqueue((job, False))
         return {'id':job, 'status':'queued'}

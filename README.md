@@ -1,6 +1,6 @@
 # HanziReel
 
-Local MVP for learning Mandarin from MP4 uploads, **direct HTTPS video links**, or **authorized YouTube subtitle imports**: Hanzi with tone-marked pinyin, English translations, and saved corrections alongside a video player. Built with React/TypeScript/Vite and FastAPI/SQLite. Local model inference needs no API key; optional YouTube caption import uses your Google OAuth client and YouTube Data API quota.
+Local MVP for learning Mandarin from MP4 uploads, **direct HTTPS video links**, **YouTube videos with a matching source MP4**, or **authorized YouTube subtitle imports**: Hanzi with tone-marked pinyin, English translations, and saved corrections alongside a video player. Built with React/TypeScript/Vite and FastAPI/SQLite. Source transcription needs no Google connection; optional YouTube caption import uses your Google OAuth client and YouTube Data API quota.
 
 ## Windows prerequisites
 
@@ -85,9 +85,31 @@ MP4 files and SQLite are stored in `data/`, outside version control. Keep this d
 
 Links may include query parameters or omit the `.mp4` suffix. The downloader checks the actual MP4 signature and then validates container, video/audio tracks, duration, and readability with FFprobe. A `video/mp4` Content-Type alone is not sufficient. HTML pages, playlists, and corrupt videos are rejected with an English error and an Upload MP4 suggestion. YouTube pages, Google Drive sharing links, and streaming pages are not direct MP4 downloads. Use the separate **YouTube** option for captions you can edit, or upload an authorized source MP4. The MP4 downloader does not use account cookies or provider-specific scraping.
 
+The downloader accepts only public HTTPS destinations, rejects embedded credentials and non-public IPs, validates every DNS answer and redirect (at most five redirects), and pins the connection to a validated IP while retaining the original TLS hostname/certificate verification. It does not use environment proxies or forward authorization/cookies across redirects. Internal, loopback, link-local, multicast, shared, and IPv6 transition destinations are blocked. FFmpeg/FFprobe are restricted to local file/pipe protocols and the MOV/MP4 demuxer so untrusted media cannot open network playlists.
+
+Downloads stream to `data/<job-id>.part` under the same `MAX_UPLOAD_MB` limit as uploads. Both declared size and actual streamed bytes are checked; the overall deadline interrupts slow socket reads as well as normal timeouts. Partial files are removed after failure and on startup. Only validated media is atomically renamed to the job's `.mp4`. Startup marks in-flight downloads interrupted so they can be retried safely.
+
+The database adds a `source_url` field without changing existing videos, translations, or edits. The source is retained for retry, including any query parameters; keep `data/` private if using signed links. Source URLs are omitted from API result/list responses. New link jobs default to English and use the same Faster-Whisper and Ollama/Qwen pipeline. No additional Python or npm dependencies are required.
+
+API: `POST /api/videos/import` with JSON `{"url":"https://example.com/video.mp4"}` returns HTTP 202 and `{ "id": "...", "status": "queued" }`. The request validates URL syntax/literal addresses only; DNS, redirects, streaming download, and media validation run in the single worker. Poll the existing `GET /api/videos/{id}` endpoint. `media_ready` indicates when the player can load; importing an unsupported host or failing download never silently falls back to fetching an internal address.
+
+## YouTube: Transcribe from source
+
+1. Open **YouTube**, then choose **Transcribe from source**. Paste a valid `https://www.youtube.com/watch?v=VIDEO_ID` or `https://youtu.be/VIDEO_ID` link.
+2. Select **Upload MP4** and choose the matching file, or select **Direct MP4 URL** and enter a public HTTPS URL to the source file. A YouTube watch page is not a source MP4 URL. Only MP4 is supported; audio-only files, SRT/VTT, and subtitle-track selection are not needed.
+3. Use the **same version** of the video as YouTube. A trimmed intro, different edit, or changed duration can shift every timestamp; HanziReel does not automatically align different edits.
+4. Click **Transcribe & Translate**. The existing background worker downloads a URL source if necessary, validates and extracts the MP4, transcribes Mandarin with Faster-Whisper, generates tone-marked pinyin, and translates into English with Qwen/Ollama. Upload size/duration limits and direct-link timeout, DNS, redirect, and private-address restrictions apply unchanged. Duplicate submissions are disabled while the request is pending.
+5. Watch the YouTube embed in the existing result panel. Click transcript rows to seek, replay segments, edit text, or export TXT/SRT. Download/transcription failures use **Retry processing**; incomplete translations use **Retry translation** with saved transcripts and manual corrections preserved. Neither path requires connecting Google.
+
+This workflow uses your supplied media for transcription and the official YouTube IFrame API for playback. It does not download media from YouTube. Google OAuth and the Data API settings below apply only to **Import subtitles**, which remains available beside this workflow.
+
+API clients can add an optional `youtube_url` multipart field to `POST /api/videos`, or JSON `{"url":"https://example.com/video.mp4","youtube_url":"https://youtu.be/VIDEO_ID"}` to `POST /api/videos/import`. Omitting that field preserves native MP4 playback and the original API behavior. Source jobs store the validated YouTube ID with `source_type=youtube` and `processing_mode=media`; the source MP4 stays in local storage for processing/retry, while playback uses YouTube. Direct source URLs remain private to storage and are omitted from result/list responses.
+
+Startup adds `processing_mode` without changing transcripts, translations, manual edits, timestamps, or files. Existing YouTube subtitle jobs are marked `captions`, existing MP4 jobs remain `media`, and new YouTube source jobs remain `media` on subsequent restarts. Back up `data/` with the backend stopped before updating if you need a rollback.
+
 ## YouTube Subtitle Import
 
-This feature uses only the official YouTube Data API for subtitles and the YouTube IFrame Player API for video playback. It never downloads YouTube video/audio, scrapes public timed-text endpoints, or runs Faster-Whisper for YouTube jobs. Subtitle timestamps and order come from the original Mandarin track; HanziReel generates phrase-aware pinyin and translates the saved segments into English with the existing Qwen/Ollama worker.
+The **Import subtitles** workflow uses only the official YouTube Data API for subtitles and the YouTube IFrame Player API for video playback. It never downloads YouTube video/audio, scrapes public timed-text endpoints, or runs Faster-Whisper. Subtitle timestamps and order come from the original Mandarin track; HanziReel generates phrase-aware pinyin and translates the saved segments into English with the existing Qwen/Ollama worker.
 
 The official [`captions.download` method](https://developers.google.com/youtube/data/reference/rest/v3/captions/download) requires permission to **edit the video's captions**. Seeing a CC button on somebody else's public video does not grant that permission. If your connected account lacks access, HanziReel explains the restriction and offers Upload MP4 if you have the source file. Listing tracks can succeed even when downloading them is forbidden.
 
@@ -101,7 +123,7 @@ The official [`captions.download` method](https://developers.google.com/youtube/
 ### Try it with a video from your own channel
 
 1. Choose a video managed by your Google/YouTube account that already has a serving Mandarin subtitle track. Ensure the video allows embedding and is playable by your browser/account.
-2. Click **YouTube**, paste either `https://www.youtube.com/watch?v=VIDEO_ID` or `https://youtu.be/VIDEO_ID`, and choose **Connect YouTube**.
+2. Click **YouTube**, choose **Import subtitles**, paste either `https://www.youtube.com/watch?v=VIDEO_ID` or `https://youtu.be/VIDEO_ID`, and choose **Connect YouTube**.
 3. Complete Google sign-in and consent for the requested `https://www.googleapis.com/auth/youtube.force-ssl` scope. The app requests this scope for caption access and performs no caption edits, uploads, deletes, or other YouTube mutations.
 4. The callback returns to HanziReel with the input link restored. Click **Load Mandarin subtitles**, select the desired simplified/traditional/auto-generated track, then **Import & Translate**.
 5. The saved job shows **Importing Mandarin subtitles**, followed by translation. Confirm Hanzi and pinyin appear while English is being processed. Click dialogue lines to seek with `seekTo()`, check automatic highlighting against `getCurrentTime()`, and use **Replay** to stop at the cue end.
@@ -115,14 +137,6 @@ OAuth state is random, bound to an HttpOnly/SameSite=Lax browser session, expire
 The input video link may be kept in browser sessionStorage and the temporary server session solely to restore it after consent. YouTube jobs persist the video ID, selected caption ID, and an opaque session lookup hash, plus the normal segments/edits. The migration defaults pre-existing jobs to `source_type=mp4` and does not change their media, language, timestamps, or corrections. No secrets or downloaded media are added to version control.
 
 Routes: `/api/youtube/status`, `/api/youtube/oauth/start`, `/api/youtube/oauth/callback`, `/api/youtube/captions`, `/api/youtube/import`, and `/api/youtube/disconnect`. Imports return HTTP 202 and reuse the existing job detail/retry/export routes. SRT is requested with `tfmt=srt` and **without** `tlang`, so translation is performed locally rather than by YouTube. The existing duration limit also bounds subtitle timestamps.
-
-The downloader accepts only public HTTPS destinations, rejects embedded credentials and non-public IPs, validates every DNS answer and redirect (at most five redirects), and pins the connection to a validated IP while retaining the original TLS hostname/certificate verification. It does not use environment proxies or forward authorization/cookies across redirects. Internal, loopback, link-local, multicast, shared, and IPv6 transition destinations are blocked. FFmpeg/FFprobe are restricted to local file/pipe protocols and the MOV/MP4 demuxer so untrusted media cannot open network playlists.
-
-Downloads stream to `data/<job-id>.part` under the same `MAX_UPLOAD_MB` limit as uploads. Both declared size and actual streamed bytes are checked; the overall deadline interrupts slow socket reads as well as normal timeouts. Partial files are removed after failure and on startup. Only validated media is atomically renamed to the job's `.mp4`. Startup marks in-flight downloads interrupted so they can be retried safely.
-
-The database adds a `source_url` field without changing existing videos, translations, or edits. The source is retained for retry, including any query parameters; keep `data/` private if using signed links. Source URLs are omitted from API result/list responses. New link jobs default to English and use the same Faster-Whisper and Ollama/Qwen pipeline. No additional Python or npm dependencies are required.
-
-API: `POST /api/videos/import` with JSON `{"url":"https://example.com/video.mp4"}` returns HTTP 202 and `{ "id": "...", "status": "queued" }`. The request validates URL syntax/literal addresses only; DNS, redirects, streaming download, and media validation run in the single worker. Poll the existing `GET /api/videos/{id}` endpoint. `media_ready` indicates when the player can load; importing an unsupported host or failing download never silently falls back to fetching an internal address.
 
 ## Existing Indonesian translations
 

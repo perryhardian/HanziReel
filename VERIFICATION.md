@@ -1,4 +1,34 @@
-# YouTube Subtitle Import verification
+# YouTube source transcription verification
+
+Checked on December 4, 2026 (Asia/Jakarta), on branch `codex/youtube-source-transcription`.
+
+| Check | Result |
+| --- | --- |
+| Backend suite | **126 passed**, no skips |
+| Frontend suite | **6 passed** |
+| Chrome browser suite | **12 passed** |
+| TypeScript / Vite production build | Passed |
+| Real source MP4 → Whisper → Qwen → English TXT/SRT | Passed, **51 segments** |
+| Real YouTube IFrame seek/highlight | Passed: clicked 35-second segment, `seekTo(35)` recorded, `getCurrentTime()` returned 35, matching row active |
+| New form desktop / 390 px mobile | Reviewed; no horizontal overflow |
+
+Commands: `..\.venv\Scripts\python.exe -m pytest -q` from `backend`; `npm test`, `npm run build`, and `$env:PLAYWRIGHT_BASE_URL='http://127.0.0.1:5174'; npm run test:e2e` from `frontend`. Local backend and Vite remain on ports 8000 and 5174. FFmpeg/FFprobe used the installed npm dev binaries; Whisper used cached `small` CPU/int8 and Ollama used installed `qwen3:4b-instruct-2507-q4_K_M`.
+
+## Source workflow and regression tests
+
+New backend tests exercise both optional-YouTube upload and HTTPS source paths through real FFprobe/FFmpeg with deterministic ASR/Ollama responses. They assert Mandarin (`zh`) transcription, tone-marked pinyin, English translations, exact 1,250–2,345 ms and 4,000–5,000 ms cue timing, exports, temporary-file cleanup, metadata, and no captions/OAuth calls even with Google configuration absent. They cover rejected YouTube URLs, file type/size restrictions, private source addresses/DNS, failed download cleanup, processing retry without a Google session, translation retry preserving edits without retranscription, and repeatable migration of older MP4/caption jobs. Existing redirect, timeout, downloader, upload, caption import, OAuth, persistence, and export tests remain passing.
+
+Browser fixtures cover source file and direct URL submissions, duplicate-submit prevention, disconnected/unconfigured Google status, missing source and SRT rejection, shared results, exact seek calls, highlighting, and replay stopping at the segment end. The original MP4/demo, direct link, and authorized caption import browser tests still pass. Screenshots are `artifacts/youtube-source-desktop.png` and `artifacts/youtube-source-mobile.png`.
+
+## Live local model and YouTube playback checks
+
+The existing local Breakfast MP4, whose original filename identifies YouTube video `4udZXPR-EPw`, was submitted as a new source upload associated with `https://www.youtube.com/watch?v=4udZXPR-EPw`. No YouTube media was downloaded and no Google cookies, login, subtitle track, or caption import were used. Job `6dbfd5fe12b5468cafaaffd144d6e2e0` progressed through queued/transcribing/translating/ready with **51 non-empty Hanzi/pinyin/English segments**. English SRT contains 51 timestamped cues and TXT identifies English. The original saved job and segment records were compared unchanged; its source MP4 hash was unchanged. Temporary WAV was removed.
+
+A separate Chrome check used the **real**, unmocked official IFrame API against this saved result. The source duration was 284.003255 seconds and YouTube reported 285 seconds. Clicking the transcript segment at 35 seconds invoked the real `seekTo(35)`, the player returned 35 seconds, and the expected transcript row was highlighted. The first test harness attempted to wrap `seekTo` before the IFrame ready event and failed; moving instrumentation to `onReady` made the real playback check pass, without an application code change. This checks one seek position and similar durations, not the accuracy of every cue or frame-identical edits.
+
+Local reports and helper scripts remain ignored under `data/` (`youtube-source-live-result.json`, `youtube-source-player-result.json`). Credentials, source MP4, database, and models are not committed. Live HTTPS-source transcription for this new associated-YouTube path was tested with mocked networking/models; the shared downloader's live HTTPS-to-local-model integration is documented in the earlier phase below. Real Google consent and owned-channel caption download remain pending as described below; this feature does not require them. Model transcription/translation quality and alignment across every segment still need user review.
+
+## Previous YouTube Subtitle Import verification
 
 Checked on December 4, 2026 (Asia/Jakarta), on branch `feat/youtube-subtitle-import`.
 

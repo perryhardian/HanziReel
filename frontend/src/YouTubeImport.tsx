@@ -1,5 +1,6 @@
 import {useEffect, useRef, useState, type FormEvent} from 'react';
 import {youtubeVideoId} from './youtubeLink';
+import {YouTubeSource} from './YouTubeSource';
 
 type Track={id:string;language:string;name:string;auto_generated:boolean;draft:boolean};
 type Connection={connected:boolean;configured:boolean;pending_url:string;error:string};
@@ -13,8 +14,10 @@ async function request<T>(url:string,init?:RequestInit):Promise<T> {
 }
 function savedLink() {try{return sessionStorage.getItem('hanzireel-youtube-link')??'';}catch{return '';}}
 
-export function YouTubeImport({onImported,disabled}:{onImported:(id:string)=>Promise<void>;disabled:boolean}) {
+export function YouTubeImport({onImported,disabled,maxUploadMb=500,onBusyChange}:{onImported:(id:string)=>Promise<void>;disabled:boolean;maxUploadMb?:number;onBusyChange?:(busy:boolean)=>void}) {
   const [url,setUrl]=useState(savedLink);
+  const [mode,setMode]=useState<'captions'|'source'>('captions');
+  const [sourceBusy,setSourceBusy]=useState(false);
   const [connection,setConnection]=useState<Connection|null>(null);
   const [tracks,setTracks]=useState<Track[]>([]);
   const [caption,setCaption]=useState('');
@@ -45,8 +48,8 @@ export function YouTubeImport({onImported,disabled}:{onImported:(id:string)=>Pro
     window.location.assign(`/api/youtube/oauth/start?${new URLSearchParams({url:url.trim(),return_origin:window.location.origin})}`);
   }
   async function perform(action:()=>Promise<void>) {
-    if(locked.current||disabled)return;locked.current=true;setBusy(true);setError('');
-    try{await action();}catch(e){setError((e as Error).message);}finally{locked.current=false;setBusy(false);}
+    if(locked.current||disabled)return;locked.current=true;setBusy(true);setError('');onBusyChange?.(true);
+    try{await action();}catch(e){setError((e as Error).message);}finally{locked.current=false;setBusy(false);onBusyChange?.(false);}
   }
   function load(e:FormEvent) {
     e.preventDefault();void perform(async()=>{
@@ -62,7 +65,12 @@ export function YouTubeImport({onImported,disabled}:{onImported:(id:string)=>Pro
   async function disconnect() {void perform(async()=>{
     await request('/api/youtube/disconnect',{method:'POST'});setConnection(c=>c?{...c,connected:false}:c);setTracks([]);setCaption('');
   });}
-  return <section className="link-import" aria-label="YouTube subtitle import">
+  return <section className="link-import" aria-label="YouTube input">
+    <div className="actions" role="group" aria-label="YouTube workflow">
+      <button type="button" aria-pressed={mode==='captions'} disabled={busy||sourceBusy} onClick={()=>setMode('captions')}>Import subtitles</button>
+      <button type="button" aria-pressed={mode==='source'} disabled={busy||sourceBusy} onClick={()=>setMode('source')}>Transcribe from source</button>
+    </div>
+    {mode==='source'?<YouTubeSource url={url} onUrlChange={update} onImported={onImported} disabled={disabled||busy} maxUploadMb={maxUploadMb} onBusyChange={value=>{setSourceBusy(value);onBusyChange?.(value);}}/>:<>
     <form onSubmit={load}>
       <label htmlFor="youtube-link">YouTube video link</label>
       <div className="link-fields"><input id="youtube-link" type="url" required maxLength={2048} placeholder="https://www.youtube.com/watch?v=…" value={url} onChange={e=>update(e.target.value)} disabled={busy}/>
@@ -74,5 +82,6 @@ export function YouTubeImport({onImported,disabled}:{onImported:(id:string)=>Pro
     {connection?.connected&&<div className="actions"><span>YouTube connected</span><button type="button" onClick={()=>void disconnect()} disabled={busy}>Disconnect YouTube</button><button type="button" onClick={connect} disabled={busy||disabled}>Reconnect YouTube</button></div>}
     {tracks.length>0&&<div className="caption-selection"><label>Mandarin subtitle track<select value={caption} onChange={e=>setCaption(e.target.value)} disabled={busy}>{tracks.map(t=><option key={t.id} value={t.id}>{t.name} · {t.language}{t.auto_generated?' · Auto-generated':''}{t.draft?' · Draft':''}</option>)}</select></label><button className="primary" type="button" onClick={importTrack} disabled={busy||disabled||!caption}>{busy?'Importing…':'Import & Translate'}</button></div>}
     {error&&<p className="error" role="alert">{error}</p>}
+    </>}
   </section>;
 }

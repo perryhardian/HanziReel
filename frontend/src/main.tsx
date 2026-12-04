@@ -7,7 +7,7 @@ import {YouTubeImport} from './YouTubeImport';
 import {YouTubePlayer,type YouTubeHandle} from './YouTubePlayer';
 import './style.css';
 
-type Video = typeof demoVideo & {media_ready?:boolean;source_type?:'mp4'|'youtube';youtube_video_id?:string};
+type Video = typeof demoVideo & {media_ready?:boolean;source_type?:'mp4'|'youtube';youtube_video_id?:string;processing_mode?:'media'|'captions'};
 type Summary = Omit<Video,'segments'>;
 const states:Record<string,string> = {queued:'Queued',downloading:'Downloading',importing:'Importing Mandarin subtitles',extracting:'Extracting audio',transcribing:'Transcribing Mandarin',ready:'Ready to study',error:'Processing failed',translation_error:'Translation incomplete',interrupted:'Processing interrupted'};
 const busy = (s:string)=>['queued','downloading','importing','extracting','transcribing','translating'].includes(s);
@@ -24,6 +24,7 @@ function App() {
   const [upload,setUpload] = useState<number|null>(null);
   const [showLink,setShowLink] = useState(false);
   const [showYouTube,setShowYouTube] = useState(()=>new URLSearchParams(window.location.search).has('youtube'));
+  const [youtubeBusy,setYouTubeBusy]=useState(false);
   const [link,setLink] = useState('');
   const [importing,setImporting] = useState(false);
   const submitting = useRef(false);
@@ -96,7 +97,7 @@ function App() {
   }
   async function importLink(e:React.FormEvent) {
     e.preventDefault();
-    if(submitting.current || upload!==null) return;
+    if(submitting.current || upload!==null || youtubeBusy) return;
     try {
       const parsed=new URL(link.trim());
       if(parsed.protocol!=='https:') throw new Error();
@@ -109,7 +110,7 @@ function App() {
     finally {submitting.current=false;setImporting(false);}
   }
   function send(file?:File) {
-    if(!file || submitting.current || upload!==null) return;
+    if(!file || submitting.current || upload!==null || youtubeBusy) return;
     if(!file.name.toLowerCase().endsWith('.mp4') || file.size>limits.max_upload_mb*1024*1024) {setError(`Choose an MP4 up to ${limits.max_upload_mb} MB.`);return;}
     setError('');setUpload(0);
     const xhr=new XMLHttpRequest();uploader.current=xhr;xhr.open('POST','/api/videos');
@@ -138,28 +139,29 @@ function App() {
     <main>
       <section className="library" aria-label="Video library">
         <label>Your videos<select value={video.id} onChange={e=>void open(e.target.value)}><option value="demo">Demo — Today’s plans</option>{library.map(v=><option key={v.id} value={v.id}>{v.name} · {translationLanguageName(v.translation_language)}</option>)}</select></label>
-        <label className={`upload-button ${upload!==null||importing?'disabled':''}`}>{upload===null?'＋ Upload MP4':upload===100?'Validating media…':`Uploading ${upload}%`}<input type="file" accept="video/mp4,.mp4" disabled={upload!==null||importing} onChange={e=>{send(e.target.files?.[0]);e.target.value='';}}/></label>
+        <label className={`upload-button ${upload!==null||importing||youtubeBusy?'disabled':''}`}>{upload===null?'＋ Upload MP4':upload===100?'Validating media…':`Uploading ${upload}%`}<input type="file" accept="video/mp4,.mp4" disabled={upload!==null||importing||youtubeBusy} onChange={e=>{send(e.target.files?.[0]);e.target.value='';}}/></label>
         <button type="button" aria-expanded={showLink} aria-controls="link-import" onClick={()=>setShowLink(v=>!v)}>Paste Video Link</button>
-        <button type="button" aria-expanded={showYouTube} aria-controls="youtube-import" onClick={()=>setShowYouTube(v=>!v)}>YouTube</button>
+        <button type="button" aria-expanded={showYouTube} aria-controls="youtube-import" disabled={youtubeBusy} onClick={()=>setShowYouTube(v=>!v)}>YouTube</button>
       </section>
       {showLink && <form id="link-import" className="link-import" onSubmit={e=>void importLink(e)}>
         <label htmlFor="video-link">Direct HTTPS video link</label>
-        <div className="link-fields"><input id="video-link" type="url" required maxLength={8192} placeholder="https://example.com/video.mp4" aria-describedby="link-help" value={link} disabled={importing} onChange={e=>setLink(e.target.value)}/><button className="primary" disabled={importing||upload!==null}>{importing?'Creating job…':'Translate'}</button></div>
+        <div className="link-fields"><input id="video-link" type="url" required maxLength={8192} placeholder="https://example.com/video.mp4" aria-describedby="link-help" value={link} disabled={importing} onChange={e=>setLink(e.target.value)}/><button className="primary" disabled={importing||upload!==null||youtubeBusy}>{importing?'Creating job…':'Translate'}</button></div>
         <p id="link-help">Direct MP4 files only, including links with query parameters. For authorized YouTube subtitles, use YouTube. Google Drive sharing pages and streaming pages require a source MP4 file.</p>
       </form>}
-      {showYouTube&&<div id="youtube-import"><YouTubeImport disabled={importing||upload!==null} onImported={async id=>{await refresh();await open(id);}}/></div>}
+      {showYouTube&&<div id="youtube-import"><YouTubeImport disabled={importing||upload!==null} maxUploadMb={limits.max_upload_mb} onBusyChange={setYouTubeBusy} onImported={async id=>{await refresh();await open(id);}}/></div>}
       {!online && <p className="notice">Demo mode is available. To upload and save videos, start the backend on port 8000.</p>}
       {error && <div className="error" role="alert">{error}<button aria-label="Dismiss message" onClick={()=>setError('')}>×</button></div>}
       <div className="workspace">
         <section className="watch" aria-label="Video player">
           <h1>{video.name}</h1>
           {video.demo===1 && <p className="demo-label">Demo mode · original animation and tones, without speech. The transcript is sample content.</p>}
+          {video.source_type==='youtube'&&video.processing_mode==='media'&&<p className="notice">Transcript timing comes from your source MP4. The YouTube video must be the same version; trimmed intros or different edits can shift timestamps.</p>}
           {video.source_type==='youtube'&&video.youtube_video_id ? <YouTubePlayer key={video.id} videoId={video.youtube_video_id} playerRef={youtubePlayer}/> : video.media_ready!==false ? <video key={video.id} ref={player} controls preload="metadata" src={video.id==='demo'?'/demo.mp4':`/api/videos/${video.id}/media`} onSeeking={()=>{const v=player.current;if(v && replayEnd.current!==null && v.currentTime*1000>replayEnd.current) replayEnd.current=null;}} onError={()=>setError('Cannot load the video. Check the backend or MP4 codec (H.264/AAC recommended).')} /> : <div className="media-placeholder">The video will be available after the download is validated.</div>}
           <div className="video-meta"><span>{video.duration>0?formatTime(video.duration*1000):'--:--'} · {video.source_type==='youtube'?'YouTube':video.demo?'Demo':'MP4'}</span><span role="status">{statusText}</span></div>
           {busy(video.status) && <div className="processing"><progress aria-label={statusText}/><p>{statusText}. You can read the transcript as soon as it is available.</p></div>}
           {video.error && <p className="error" role="status">{video.error}</p>}
           <div className="actions">
-            {!video.demo && !busy(video.status) && <><button onClick={()=>void retry(true)} disabled={!video.segments.length}>Retry translation</button>{['error','interrupted'].includes(video.status) && <button onClick={()=>void retry(false)}>{video.source_type==='youtube'?'Retry subtitle import':'Retry processing'}</button>}</>}
+            {!video.demo && !busy(video.status) && <><button onClick={()=>void retry(true)} disabled={!video.segments.length}>Retry translation</button>{['error','interrupted'].includes(video.status) && <button onClick={()=>void retry(false)}>{video.source_type==='youtube'&&video.processing_mode!=='media'?'Retry subtitle import':'Retry processing'}</button>}</>}
           </div>
           <details><summary>How to study</summary><p>Click a line to play from its start. The ↻ button plays one segment, then stops. Use Tab and Enter for keyboard navigation.</p><p>Upload a Mandarin MP4 up to {limits.max_upload_mb} MB / {Math.floor(limits.max_duration_seconds/60)} minutes. Videos and corrections are saved on this computer. New videos are translated into English.</p></details>
         </section>
