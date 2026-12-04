@@ -5,3 +5,4 @@ pypinyin>=0.53,<1
 httpx>=0.28,<1
 faster-whisper>=1.1,<2
 pytest>=8,<10
+srt>=3.5,<4

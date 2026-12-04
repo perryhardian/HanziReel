@@ -1,4 +1,29 @@
-# Paste Video Link verification
+# YouTube Subtitle Import verification
+
+Checked on December 4, 2026 (Asia/Jakarta), on branch `feat/youtube-subtitle-import`.
+
+| Check | Result |
+| --- | --- |
+| Backend suite | **117 passed**, no skips |
+| Frontend suite | **6 passed** |
+| Chrome browser suite | **9 passed** |
+| TypeScript / Vite production build | Passed |
+| Local OAuth configuration smoke check | Configured, HttpOnly session cookie, correct Google authorization host/scope/PKCE/callback, invalid state HTTP 400 |
+| Existing MP4 upload and HTTPS import | Existing validation/extraction, processing, range playback, retry, and export regressions pass |
+
+Google OAuth configuration keys were checked for presence only; their values were not printed, logged, or changed. The local redirect smoke check used the real configuration but did not follow the Google login redirect or exchange any authorization code. Callback access logs redact the query string. New `.env.example` values are placeholders and the registered public callback URL only.
+
+Backend tests mock Google token and captions responses. They verify session-bound/expiring/one-use state, rejection of wrong-session callbacks, PKCE, consent cancellation and link restoration, server-side refresh, safe status responses, redirect-origin restrictions, and callback log redaction. YouTube URL tests cover both supported formats, malformed IDs, repeated `v` parameters, lookalike domains, credentials, and unsupported paths. Caption tests select Mandarin tracks, exclude non-Mandarin or unavailable tracks, reject unlisted selections, and report missing tracks, permission-to-edit failures, API quota, missing video/track, and revoked authorization distinctly.
+
+The import integration test downloads an SRT fixture via a mocked official caption response (`tfmt=srt`, no `tlang`), keeps cue order and exact milliseconds (including overlapping cues), strips display markup, and saves Hanzi/pinyin/English through the normal worker. It explicitly fails if the YouTube path calls FFmpeg, media download, or Whisper. It checks exports, edits surviving translation retry, reconnect requirements when retrying a failed import, and database persistence/migration for existing MP4 jobs.
+
+The browser fixture returns from OAuth with the input link restored, loads two Mandarin tracks, imports the selected one, and renders the YouTube source. A simulated IFrame API verifies `seekTo`, `getCurrentTime`, active-row following, and segment replay. Other browser cases exercise permission denial, invalid links before OAuth navigation, the MP4 alternative, and all pre-existing MP4/demo flows. This does **not** claim playback of a real Google-authorized video. Desktop/mobile screenshots of the disconnected-but-configured YouTube form are in `artifacts/youtube-desktop.png` and `artifacts/youtube-mobile.png`.
+
+Regression checks exposed two issues that were fixed: the extra input option caused mobile flex wrapping overflow, and an existing download timer could report a generic disconnect if a Windows timer fired just before the monotonic deadline check. The mobile layout now stays within 390 px, and the downloader records the timer-expired signal explicitly. Original direct-link safety tests remain passing.
+
+**Manual verification pending:** Google sign-in/consent, real `captions.list`/`captions.download` for a video in the user's managed channel, and real IFrame playback of that video. These require the user's manual Google login and an owned/manageable video with Mandarin subtitles; neither a user login nor a managed-channel video was assumed. No Google access/refresh tokens were obtained during this session. Follow the owned-channel checklist in [README.md](README.md). The import-to-English worker is covered with deterministic mocks; live Qwen translation was verified in previous phases below, not with a live OAuth-caption download in this phase.
+
+## Previous Paste Video Link verification
 
 Verified on December 4, 2026 (Asia/Jakarta).
 

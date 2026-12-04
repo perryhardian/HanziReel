@@ -1,6 +1,6 @@
 # HanziReel
 
-Local MVP for learning Mandarin from MP4 uploads or **direct HTTPS video links**: Hanzi with tone-marked pinyin, **English translations**, and saved corrections alongside a video player. Built with React/TypeScript/Vite and FastAPI/SQLite. No API key or per-request fees.
+Local MVP for learning Mandarin from MP4 uploads, **direct HTTPS video links**, or **authorized YouTube subtitle imports**: Hanzi with tone-marked pinyin, English translations, and saved corrections alongside a video player. Built with React/TypeScript/Vite and FastAPI/SQLite. Local model inference needs no API key; optional YouTube caption import uses your Google OAuth client and YouTube Data API quota.
 
 ## Windows prerequisites
 
@@ -24,7 +24,8 @@ cd C:\Kuliah\Project\HanziReel\Code
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 cd backend
-Copy-Item .env.example .env
+# First setup only: preserve an existing .env containing your OAuth credentials.
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --env-file .env
 ```
 
@@ -56,6 +57,10 @@ Edit `backend/.env` (loaded by `--env-file` above), or set `$env:NAME="value"` b
 | `WHISPER_COMPUTE_TYPE` | `int8` | Match the device, for example `float16` on a supported GPU |
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | Local Ollama service |
 | `OLLAMA_MODEL` | `qwen3:4b-instruct-2507-q4_K_M` | Translation model tag |
+| `GOOGLE_CLIENT_ID` | Not set | Google OAuth Web application client ID |
+| `GOOGLE_CLIENT_SECRET` | Not set | Backend-only OAuth secret; never place it in Vite variables |
+| `GOOGLE_REDIRECT_URI` | Not set | Must exactly match `http://127.0.0.1:8000/api/youtube/oauth/callback` |
+| `FRONTEND_URL` | `http://127.0.0.1:5174` | Default OAuth return origin; local ports 5173 and 5174 are also allowed |
 
 Faster-Whisper downloads its model on first transcription; subsequent processing runs locally with the cached model. Set `WHISPER_MODEL=large-v3-turbo` to use that model on a suitable machine; follow the [Faster-Whisper CUDA/CTranslate2 requirements](https://github.com/SYSTRAN/faster-whisper#gpu) for GPU use. H.264/AAC MP4 is recommended for browser playback.
 
@@ -69,7 +74,7 @@ Faster-Whisper downloads its model on first transcription; subsequent processing
 6. If translation remains incomplete, Hanzi/pinyin remain accessible. The error distinguishes an unreachable Ollama service, a missing model, a timeout/service error, and a response that could not be validated after fallback. Invalid responses do not tell you to start an already-running Ollama service. Connection and HTTP errors do not trigger batch splitting. Choose `Retry translation` after addressing the reported issue; only pending/failed/stale segments are retried using the recorded target. Interrupted jobs are marked at startup; retries reuse saved transcripts and corrections. Temporary WAV files are removed.
 7. Reopen saved videos using `Your videos` after restarting. Export TXT or SRT from the transcript panel. TXT includes a language header. Translation SRT contains only available translations with their original timestamps. Filenames identify the language: `.en.srt`, `.id.srt`, or `.zh.srt` for Hanzi.
 
-MP4 files and SQLite are stored in `data/`, outside version control. Keep this directory to retain results. Upload validation runs after multipart parsing; there is no pre-parser request-body limit. Timing and segmentation depend on ASR quality. Accounts, YouTube integration, and cloud deployment are out of scope.
+MP4 files and SQLite are stored in `data/`, outside version control. Keep this directory to retain results. Upload validation runs after multipart parsing; there is no pre-parser request-body limit. MP4 timing and segmentation depend on ASR quality. Cloud deployment and application user accounts remain out of scope; Google connection is used only for authorized subtitle access.
 
 ## Paste Video Link
 
@@ -78,7 +83,38 @@ MP4 files and SQLite are stored in `data/`, outside version control. Keep this d
 3. The existing results panel opens immediately. A job may first be queued behind another job, then shows **Downloading**, **Extracting audio**, **Transcribing Mandarin**, and **Translating into English**. The player appears after download and validation; Hanzi/pinyin appear as soon as transcription is saved.
 4. Use the same seek, replay, edit, translation retry, and TXT/SRT export controls as for uploads. If a download fails, choose **Retry processing** to redownload into the same job. Translation retry reuses the saved media and transcript.
 
-Links may include query parameters or omit the `.mp4` suffix. The downloader checks the actual MP4 signature and then validates container, video/audio tracks, duration, and readability with FFprobe. A `video/mp4` Content-Type alone is not sufficient. HTML pages, playlists, and corrupt videos are rejected with an English error and an Upload MP4 suggestion. YouTube pages, Google Drive sharing links, and streaming services are outside this MVP; download an authorized MP4 yourself and upload it instead. No login, cookies, or provider-specific scraping is supported.
+Links may include query parameters or omit the `.mp4` suffix. The downloader checks the actual MP4 signature and then validates container, video/audio tracks, duration, and readability with FFprobe. A `video/mp4` Content-Type alone is not sufficient. HTML pages, playlists, and corrupt videos are rejected with an English error and an Upload MP4 suggestion. YouTube pages, Google Drive sharing links, and streaming pages are not direct MP4 downloads. Use the separate **YouTube** option for captions you can edit, or upload an authorized source MP4. The MP4 downloader does not use account cookies or provider-specific scraping.
+
+## YouTube Subtitle Import
+
+This feature uses only the official YouTube Data API for subtitles and the YouTube IFrame Player API for video playback. It never downloads YouTube video/audio, scrapes public timed-text endpoints, or runs Faster-Whisper for YouTube jobs. Subtitle timestamps and order come from the original Mandarin track; HanziReel generates phrase-aware pinyin and translates the saved segments into English with the existing Qwen/Ollama worker.
+
+The official [`captions.download` method](https://developers.google.com/youtube/data/reference/rest/v3/captions/download) requires permission to **edit the video's captions**. Seeing a CC button on somebody else's public video does not grant that permission. If your connected account lacks access, HanziReel explains the restriction and offers Upload MP4 if you have the source file. Listing tracks can succeed even when downloading them is forbidden.
+
+### Local setup
+
+1. Install the updated backend requirements (`.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt` from the project root). The new dependency is the `srt` parser.
+2. Keep the existing `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` names in `backend/.env`. There is no alternative variable-name mapping. `.env.example` has placeholders only. Do not copy it over an existing `.env` or commit your real credentials.
+3. In the Google Cloud Web OAuth client, register exactly `http://127.0.0.1:8000/api/youtube/oauth/callback`. Enable YouTube Data API v3 and make your account a test user if the OAuth consent app is still in testing.
+4. Start the single backend process with `--env-file .env` and the frontend at port 5174 (or 5173). Open `http://127.0.0.1:5174`, **not** `localhost`: the callback and session cookie must use the same hostname. Keep Ollama and the configured Qwen model running for English translation.
+
+### Try it with a video from your own channel
+
+1. Choose a video managed by your Google/YouTube account that already has a serving Mandarin subtitle track. Ensure the video allows embedding and is playable by your browser/account.
+2. Click **YouTube**, paste either `https://www.youtube.com/watch?v=VIDEO_ID` or `https://youtu.be/VIDEO_ID`, and choose **Connect YouTube**.
+3. Complete Google sign-in and consent for the requested `https://www.googleapis.com/auth/youtube.force-ssl` scope. The app requests this scope for caption access and performs no caption edits, uploads, deletes, or other YouTube mutations.
+4. The callback returns to HanziReel with the input link restored. Click **Load Mandarin subtitles**, select the desired simplified/traditional/auto-generated track, then **Import & Translate**.
+5. The saved job shows **Importing Mandarin subtitles**, followed by translation. Confirm Hanzi and pinyin appear while English is being processed. Click dialogue lines to seek with `seekTo()`, check automatic highlighting against `getCurrentTime()`, and use **Replay** to stop at the cue end.
+6. Edit one segment, export TXT/SRT, and retry translation. Saved successful/manual translations and original timestamps are preserved. If caption access expires before import succeeds, reconnect and choose **Retry subtitle import**; already imported text needs no Google token for translation retry.
+7. Restart the backend and reopen the saved job to confirm persistence. The embed remains a YouTube player; MP4 jobs, including older records, still use the native video player. A private/non-embeddable/unavailable video may show a player-access error even when its transcript was imported successfully.
+
+### Sessions and privacy
+
+OAuth state is random, bound to an HttpOnly/SameSite=Lax browser session, expires after ten minutes, and is consumed once. PKCE is used for code exchange. Return origins are allowlisted; the callback query is removed from access logs and never forwarded to the frontend. Access and refresh tokens remain only in server memory, associated with the opaque browser session. They are not in JavaScript storage, API responses, SQLite, exported files, or `.env`. Token refresh occurs server-side. Sessions expire after 24 hours; restarting the backend clears connections, so reconnect when importing more captions. **Disconnect YouTube** forgets the local credentials; it does not revoke Google-side app permissions.
+
+The input video link may be kept in browser sessionStorage and the temporary server session solely to restore it after consent. YouTube jobs persist the video ID, selected caption ID, and an opaque session lookup hash, plus the normal segments/edits. The migration defaults pre-existing jobs to `source_type=mp4` and does not change their media, language, timestamps, or corrections. No secrets or downloaded media are added to version control.
+
+Routes: `/api/youtube/status`, `/api/youtube/oauth/start`, `/api/youtube/oauth/callback`, `/api/youtube/captions`, `/api/youtube/import`, and `/api/youtube/disconnect`. Imports return HTTP 202 and reuse the existing job detail/retry/export routes. SRT is requested with `tfmt=srt` and **without** `tlang`, so translation is performed locally rather than by YouTube. The existing duration limit also bounds subtitle timestamps.
 
 The downloader accepts only public HTTPS destinations, rejects embedded credentials and non-public IPs, validates every DNS answer and redirect (at most five redirects), and pins the connection to a validated IP while retaining the original TLS hostname/certificate verification. It does not use environment proxies or forward authorization/cookies across redirects. Internal, loopback, link-local, multicast, shared, and IPv6 transition destinations are blocked. FFmpeg/FFprobe are restricted to local file/pipe protocols and the MOV/MP4 demuxer so untrusted media cannot open network playlists.
 

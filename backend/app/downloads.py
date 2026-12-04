@@ -140,6 +140,7 @@ def abort_connection(connection):
 def download_video(url, destination: Path, max_bytes: int, timeout: float):
     """Write only to a temporary path; delete it on every failed download."""
     deadline = time.monotonic() + timeout
+    expired = threading.Event()
     try:
         current = validate_url(url)
         for hop in range(6):
@@ -147,7 +148,10 @@ def download_video(url, destination: Path, max_bytes: int, timeout: float):
             addresses = resolve_public(parsed.hostname, parsed.port or 443, remaining(deadline))
             connection = PinnedHTTPSConnection(parsed.hostname, parsed.port or 443, addresses, deadline)
             response = None
-            timer = threading.Timer(remaining(deadline), abort_connection, args=(connection,))
+            def expire(conn=connection):
+                expired.set()
+                abort_connection(conn)
+            timer = threading.Timer(remaining(deadline), expire)
             timer.daemon = True
             timer.start()
             try:
@@ -195,6 +199,8 @@ def download_video(url, destination: Path, max_bytes: int, timeout: float):
                             prefix.extend(chunk[:4096-len(prefix)])
                         file.write(chunk)
                 remaining(deadline)
+                if expired.is_set():
+                    raise DownloadError('The video download timed out. Retry or use Upload MP4.')
                 if length is not None and size != length:
                     raise DownloadError('The video download was incomplete. Please retry or use Upload MP4.')
                 if prefix.lstrip().lower().startswith((b'<!doctype', b'<html')):
@@ -211,7 +217,7 @@ def download_video(url, destination: Path, max_bytes: int, timeout: float):
         destination.unlink(missing_ok=True)
         if isinstance(exc, DownloadError):
             raise
-        if time.monotonic() >= deadline:
+        if expired.is_set() or time.monotonic() >= deadline:
             raise DownloadError('The video download timed out. Retry or use Upload MP4.') from exc
         if isinstance(exc, (TimeoutError, socket.timeout)):
             raise DownloadError('The video download timed out. Retry or use Upload MP4.') from exc

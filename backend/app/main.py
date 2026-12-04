@@ -11,13 +11,15 @@ import uuid
 from contextlib import asynccontextmanager, contextmanager
 
 import httpx
-from fastapi import FastAPI, HTTPException, UploadFile, File
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request
+from fastapi.responses import FileResponse, Response, JSONResponse
 from pydantic import BaseModel, Field
 
 from .core import (ruby_units, validate_translations, validate_single_translation, export_segments,
                    DEFAULT_TRANSLATION_LANGUAGE, translation_prompt)
 from .downloads import download_video, validate_url
+from . import youtube as yt
+from .youtube_routes import create_router
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.getenv("HANZIREEL_DATA", str(ROOT / "data"))).resolve()
@@ -29,7 +31,7 @@ FFMPEG = os.getenv("FFMPEG_PATH", "ffmpeg")
 FFPROBE = os.getenv("FFPROBE_PATH", "ffprobe")
 MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct-2507-q4_K_M")
 OLLAMA = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
-ACTIVE = ("queued", "downloading", "extracting", "transcribing", "translating")
+ACTIVE = ("queued", "downloading", "importing", "extracting", "transcribing", "translating")
 tasks = queue.Queue()
 whisper_model = None
 log = logging.getLogger("hanzireel")
@@ -73,7 +75,11 @@ def init_db():
             c.execute("UPDATE videos SET error=? WHERE status='translation_error'", (translation_error_message(),))
         if 'source_url' not in {r['name'] for r in c.execute('PRAGMA table_info(videos)')}:
             c.execute("ALTER TABLE videos ADD COLUMN source_url TEXT NOT NULL DEFAULT ''")
-        c.execute("UPDATE videos SET status='interrupted', error='Processing was interrupted when the app stopped. Please retry.' WHERE status IN ('queued','downloading','extracting','transcribing','translating','interrupted')")
+        columns = {r['name'] for r in c.execute('PRAGMA table_info(videos)')}
+        for name, default in [('source_type', 'mp4'), ('youtube_video_id', ''), ('youtube_caption_id', ''), ('youtube_session_key', '')]:
+            if name not in columns:
+                c.execute(f"ALTER TABLE videos ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
+        c.execute("UPDATE videos SET status='interrupted', error='Processing was interrupted when the app stopped. Please retry.' WHERE status IN ('queued','downloading','importing','extracting','transcribing','translating','interrupted')")
 
 
 def get_video(ident):
@@ -225,6 +231,17 @@ def process(ident, only_translation):
     audio = DATA / f"{ident}.wav"
     partial = DATA / f"{ident}.part"
     try:
+        if video['source_type'] == 'youtube':
+            if not only_translation and not segments_for(ident):
+                status(ident, 'importing')
+                cues = yt.download_captions(video['youtube_session_key'], video['youtube_video_id'], video['youtube_caption_id'], MAX_SECONDS)
+                rows = [(ident, i, s['start_ms'], s['end_ms'], s['hanzi'], json.dumps(ruby_units(s['hanzi']), ensure_ascii=False)) for i, s in enumerate(cues)]
+                with db() as c:
+                    c.executemany("INSERT INTO segments(video_id,position,start_ms,end_ms,hanzi,units) VALUES (?,?,?,?,?,?)", rows)
+                    c.execute('UPDATE videos SET duration=? WHERE id=?', (max(s['end_ms'] for s in cues)/1000, ident))
+            status(ident, 'translating')
+            translate(ident)
+            return
         if not only_translation and not segments_for(ident):
             if video['source_url']:
                 media_path = Path(video['path'])
@@ -260,6 +277,9 @@ def process(ident, only_translation):
             audio.unlink(missing_ok=True)
         status(ident, "translating")
         translate(ident)
+    except yt.YouTubeError as exc:
+        log.warning('YouTube subtitle import failed: %s', exc)
+        status(ident, 'error', str(exc))
     except Exception as exc:
         log.exception("Processing failed")
         message = str(exc) if isinstance(exc, ValueError) else "Processing failed. Check the Faster-Whisper installation, model, and backend log, then retry."
@@ -283,6 +303,7 @@ def worker():
 
 @asynccontextmanager
 async def lifespan(app):
+    yt.configure_logging()
     init_db()
     for path in DATA.glob("*.wav"):
         path.unlink(missing_ok=True)
@@ -295,12 +316,18 @@ async def lifespan(app):
 
 
 app = FastAPI(title="HanziReel local API", lifespan=lifespan)
+app.include_router(create_router(db, lambda task: tasks.put(task)))
+
+
+@app.exception_handler(yt.YouTubeError)
+async def youtube_error(request: Request, exc: yt.YouTubeError):
+    return JSONResponse({'detail':str(exc)}, status_code=exc.status_code, headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer'})
 
 
 @app.get("/api/videos")
 def list_videos():
     with db() as c:
-        return [dict(r) for r in c.execute("SELECT id,name,duration,status,error,demo,translation_language FROM videos ORDER BY created_at DESC, rowid DESC")]
+        return [dict(r) for r in c.execute("SELECT id,name,duration,status,error,demo,translation_language,source_type,youtube_video_id FROM videos ORDER BY created_at DESC, rowid DESC")]
 
 
 @app.get("/api/config")
@@ -358,26 +385,39 @@ def import_video(payload: LinkImport):
 @app.get("/api/videos/{ident}")
 def detail(ident: str):
     video = get_video(ident)
-    video['media_ready'] = Path(video.pop('path')).is_file()
+    path = video.pop('path')
+    video['media_ready'] = video['source_type'] == 'youtube' or Path(path).is_file()
     video.pop('source_url', None)  # Signed URLs may contain access tokens.
+    video.pop('youtube_session_key', None)
     return dict(video, segments=segments_for(ident))
 
 
 @app.get("/api/videos/{ident}/media")
 def media(ident: str):
-    path = get_video(ident)['path']
+    video = get_video(ident)
+    if video['source_type'] == 'youtube':
+        raise HTTPException(400, 'YouTube videos play through the embedded YouTube player.')
+    path = video['path']
     if not Path(path).is_file():
         raise HTTPException(409, 'The video is not available yet. Wait for the download or retry processing.')
     return FileResponse(path, media_type="video/mp4")
 
 
 @app.post("/api/videos/{ident}/retry")
-def retry(ident: str, translation_only: bool = False):
-    get_video(ident)
+def retry(ident: str, request: Request, translation_only: bool = False):
+    video = get_video(ident)
     if translation_only and not segments_for(ident):
         raise HTTPException(409, "The transcript is not available yet.")
+    key = None
+    if video['source_type'] == 'youtube' and not translation_only and not segments_for(ident):
+        yt.check_origin(request.headers.get('origin'))
+        key, item, _ = yt.session(request.cookies.get(yt.COOKIE))
+        if not item['token']:
+            raise yt.YouTubeError('Reconnect YouTube before retrying subtitle import.', 401)
     with db() as c:
-        changed = c.execute("UPDATE videos SET status='queued', error='' WHERE id=? AND status NOT IN ('queued','downloading','extracting','transcribing','translating')", (ident,)).rowcount
+        changed = c.execute("UPDATE videos SET status='queued', error='' WHERE id=? AND status NOT IN ('queued','downloading','importing','extracting','transcribing','translating')", (ident,)).rowcount
+        if changed and key:
+            c.execute('UPDATE videos SET youtube_session_key=? WHERE id=?', (key, ident))
     if not changed:
         raise HTTPException(409, "This video is still being processed.")
     tasks.put((ident, translation_only))
