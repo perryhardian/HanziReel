@@ -5,10 +5,10 @@ import {demoVideo} from './demo';
 import {translationLanguageName} from './language';
 import './style.css';
 
-type Video = typeof demoVideo;
+type Video = typeof demoVideo & {media_ready?:boolean};
 type Summary = Omit<Video,'segments'>;
-const states:Record<string,string> = {queued:'Queued',extracting:'Extracting audio',transcribing:'Transcribing Mandarin',ready:'Ready to study',error:'Processing failed',translation_error:'Translation incomplete',interrupted:'Processing interrupted'};
-const busy = (s:string)=>['queued','extracting','transcribing','translating'].includes(s);
+const states:Record<string,string> = {queued:'Queued',downloading:'Downloading',extracting:'Extracting audio',transcribing:'Transcribing Mandarin',ready:'Ready to study',error:'Processing failed',translation_error:'Translation incomplete',interrupted:'Processing interrupted'};
+const busy = (s:string)=>['queued','downloading','extracting','transcribing','translating'].includes(s);
 async function api<T>(url:string, init?:RequestInit):Promise<T> {
   const r = await fetch(url,init);
   if(!r.ok) { let message = 'Cannot reach the backend.'; try { const data = await r.json(); message = typeof data.detail==='string'?data.detail:'Invalid data. Please check your input.'; } catch {} throw new Error(message); }
@@ -20,6 +20,10 @@ function App() {
   const [online,setOnline] = useState(false);
   const [error,setError] = useState('');
   const [upload,setUpload] = useState<number|null>(null);
+  const [showLink,setShowLink] = useState(false);
+  const [link,setLink] = useState('');
+  const [importing,setImporting] = useState(false);
+  const submitting = useRef(false);
   const [follow,setFollow] = useState(true);
   const [active,setActive] = useState<number|null>(null);
   const [editing,setEditing] = useState<Segment|null>(null);
@@ -60,7 +64,7 @@ function App() {
       frame=requestAnimationFrame(tick);
     }
     frame=requestAnimationFrame(tick);return ()=>cancelAnimationFrame(frame);
-  },[video.segments]);
+  },[video.segments,video.media_ready,video.id]);
   async function open(id:string) {
     chosen.current=id;setError('');setEditing(null);replayEnd.current=null;setActive(null);
     if(id==='demo') {setVideo(demoVideo);return;}
@@ -74,8 +78,22 @@ function App() {
   async function retry(translation:boolean) {
     setError('');try {await api(`/api/videos/${video.id}/retry?translation_only=${translation}`,{method:'POST'});setVideo(v=>({...v,status:'queued',error:''}));}catch(e){setError((e as Error).message);}
   }
+  async function importLink(e:React.FormEvent) {
+    e.preventDefault();
+    if(submitting.current || upload!==null) return;
+    try {
+      const parsed=new URL(link.trim());
+      if(parsed.protocol!=='https:') throw new Error();
+    } catch {setError('Enter a direct HTTPS link to an MP4 file, or use Upload MP4.');return;}
+    submitting.current=true;setImporting(true);setError('');
+    try {
+      const job=await api<{id:string}>('/api/videos/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:link.trim()})});
+      await refresh();await open(job.id);setLink('');
+    } catch(e) {setError((e as Error).message);}
+    finally {submitting.current=false;setImporting(false);}
+  }
   function send(file?:File) {
-    if(!file) return;
+    if(!file || submitting.current || upload!==null) return;
     if(!file.name.toLowerCase().endsWith('.mp4') || file.size>limits.max_upload_mb*1024*1024) {setError(`Choose an MP4 up to ${limits.max_upload_mb} MB.`);return;}
     setError('');setUpload(0);
     const xhr=new XMLHttpRequest();uploader.current=xhr;xhr.open('POST','/api/videos');
@@ -104,16 +122,22 @@ function App() {
     <main>
       <section className="library" aria-label="Video library">
         <label>Your videos<select value={video.id} onChange={e=>void open(e.target.value)}><option value="demo">Demo — Today’s plans</option>{library.map(v=><option key={v.id} value={v.id}>{v.name} · {translationLanguageName(v.translation_language)}</option>)}</select></label>
-        <label className={`upload-button ${upload!==null?'disabled':''}`}>{upload===null?'＋ Upload MP4':upload===100?'Validating media…':`Uploading ${upload}%`}<input type="file" accept="video/mp4,.mp4" disabled={upload!==null} onChange={e=>{send(e.target.files?.[0]);e.target.value='';}}/></label>
+        <label className={`upload-button ${upload!==null||importing?'disabled':''}`}>{upload===null?'＋ Upload MP4':upload===100?'Validating media…':`Uploading ${upload}%`}<input type="file" accept="video/mp4,.mp4" disabled={upload!==null||importing} onChange={e=>{send(e.target.files?.[0]);e.target.value='';}}/></label>
+        <button type="button" aria-expanded={showLink} aria-controls="link-import" onClick={()=>setShowLink(v=>!v)}>Paste Video Link</button>
       </section>
+      {showLink && <form id="link-import" className="link-import" onSubmit={e=>void importLink(e)}>
+        <label htmlFor="video-link">Direct HTTPS video link</label>
+        <div className="link-fields"><input id="video-link" type="url" required maxLength={8192} placeholder="https://example.com/video.mp4" aria-describedby="link-help" value={link} disabled={importing} onChange={e=>setLink(e.target.value)}/><button className="primary" disabled={importing||upload!==null}>{importing?'Creating job…':'Translate'}</button></div>
+        <p id="link-help">Direct MP4 files only, including links with query parameters. YouTube, Google Drive sharing pages, and streaming services are not supported. Use Upload MP4 for other sources.</p>
+      </form>}
       {!online && <p className="notice">Demo mode is available. To upload and save videos, start the backend on port 8000.</p>}
       {error && <div className="error" role="alert">{error}<button aria-label="Dismiss message" onClick={()=>setError('')}>×</button></div>}
       <div className="workspace">
         <section className="watch" aria-label="Video player">
           <h1>{video.name}</h1>
           {video.demo===1 && <p className="demo-label">Demo mode · original animation and tones, without speech. The transcript is sample content.</p>}
-          <video key={video.id} ref={player} controls preload="metadata" src={video.id==='demo'?'/demo.mp4':`/api/videos/${video.id}/media`} onSeeking={()=>{const v=player.current;if(v && replayEnd.current!==null && v.currentTime*1000>replayEnd.current) replayEnd.current=null;}} onError={()=>setError('Cannot load the video. Check the backend or MP4 codec (H.264/AAC recommended).')} />
-          <div className="video-meta"><span>{formatTime(video.duration*1000)} · {video.demo?'Demo':'MP4'}</span><span role="status">{statusText}</span></div>
+          {video.media_ready!==false ? <video key={video.id} ref={player} controls preload="metadata" src={video.id==='demo'?'/demo.mp4':`/api/videos/${video.id}/media`} onSeeking={()=>{const v=player.current;if(v && replayEnd.current!==null && v.currentTime*1000>replayEnd.current) replayEnd.current=null;}} onError={()=>setError('Cannot load the video. Check the backend or MP4 codec (H.264/AAC recommended).')} /> : <div className="media-placeholder">The video will be available after the download is validated.</div>}
+          <div className="video-meta"><span>{video.duration>0?formatTime(video.duration*1000):'--:--'} · {video.demo?'Demo':'MP4'}</span><span role="status">{statusText}</span></div>
           {busy(video.status) && <div className="processing"><progress aria-label={statusText}/><p>{statusText}. You can read the transcript as soon as it is available.</p></div>}
           {video.error && <p className="error" role="status">{video.error}</p>}
           <div className="actions">

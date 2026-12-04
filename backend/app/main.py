@@ -17,17 +17,19 @@ from pydantic import BaseModel, Field
 
 from .core import (ruby_units, validate_translations, validate_single_translation, export_segments,
                    DEFAULT_TRANSLATION_LANGUAGE, translation_prompt)
+from .downloads import download_video, validate_url
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.getenv("HANZIREEL_DATA", str(ROOT / "data"))).resolve()
 DATA.mkdir(parents=True, exist_ok=True)
 MAX_BYTES = int(os.getenv("MAX_UPLOAD_MB", "500")) * 1024 * 1024
 MAX_SECONDS = int(os.getenv("MAX_DURATION_SECONDS", "3600"))
+DOWNLOAD_TIMEOUT = float(os.getenv("DOWNLOAD_TIMEOUT_SECONDS", "300"))
 FFMPEG = os.getenv("FFMPEG_PATH", "ffmpeg")
 FFPROBE = os.getenv("FFPROBE_PATH", "ffprobe")
 MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct-2507-q4_K_M")
 OLLAMA = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
-ACTIVE = ("queued", "extracting", "transcribing", "translating")
+ACTIVE = ("queued", "downloading", "extracting", "transcribing", "translating")
 tasks = queue.Queue()
 whisper_model = None
 log = logging.getLogger("hanzireel")
@@ -69,7 +71,9 @@ def init_db():
             # Old diagnostic messages were Indonesian; replace only diagnostics.
             c.execute("UPDATE videos SET error='Processing failed. Check the backend log and retry.' WHERE status='error' AND error!=''")
             c.execute("UPDATE videos SET error=? WHERE status='translation_error'", (translation_error_message(),))
-        c.execute("UPDATE videos SET status='interrupted', error='Processing was interrupted when the app stopped. Please retry.' WHERE status IN ('queued','extracting','transcribing','translating','interrupted')")
+        if 'source_url' not in {r['name'] for r in c.execute('PRAGMA table_info(videos)')}:
+            c.execute("ALTER TABLE videos ADD COLUMN source_url TEXT NOT NULL DEFAULT ''")
+        c.execute("UPDATE videos SET status='interrupted', error='Processing was interrupted when the app stopped. Please retry.' WHERE status IN ('queued','downloading','extracting','transcribing','translating','interrupted')")
 
 
 def get_video(ident):
@@ -103,7 +107,8 @@ def command(args, timeout=120):
 
 
 def probe(path):
-    result = json.loads(command([FFPROBE, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)]))
+    # Untrusted media must never make FFmpeg follow network/playlist references.
+    result = json.loads(command([FFPROBE, "-v", "error", "-protocol_whitelist", "file,pipe", "-f", "mov", "-show_format", "-show_streams", "-of", "json", str(path)]))
     duration = float(result.get("format", {}).get("duration", 0))
     streams = result.get("streams", [])
     formats = result.get("format", {}).get("format_name", "").split(",")
@@ -218,10 +223,23 @@ def process(ident, only_translation):
     global whisper_model
     video = get_video(ident)
     audio = DATA / f"{ident}.wav"
+    partial = DATA / f"{ident}.part"
     try:
         if not only_translation and not segments_for(ident):
+            if video['source_url']:
+                media_path = Path(video['path'])
+                if not media_path.is_file():
+                    status(ident, 'downloading')
+                    download_video(video['source_url'], partial, MAX_BYTES, DOWNLOAD_TIMEOUT)
+                    duration = probe(partial)
+                    partial.replace(media_path)
+                else:
+                    duration = probe(media_path)
+                with db() as c:
+                    c.execute('UPDATE videos SET duration=? WHERE id=?', (duration, ident))
+                video['duration'] = duration
             status(ident, "extracting")
-            command([FFMPEG, "-y", "-i", video['path'], "-vn", "-ac", "1", "-ar", "16000", str(audio)], timeout=600)
+            command([FFMPEG, "-y", "-protocol_whitelist", "file,pipe", "-f", "mov", "-i", video['path'], "-vn", "-ac", "1", "-ar", "16000", str(audio)], timeout=600)
             status(ident, "transcribing")
             if whisper_model is None:
                 from faster_whisper import WhisperModel
@@ -248,6 +266,7 @@ def process(ident, only_translation):
         status(ident, "error", message)
     finally:
         audio.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
 
 
 def worker():
@@ -266,6 +285,8 @@ def worker():
 async def lifespan(app):
     init_db()
     for path in DATA.glob("*.wav"):
+        path.unlink(missing_ok=True)
+    for path in DATA.glob('*.part'):
         path.unlink(missing_ok=True)
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
@@ -315,16 +336,39 @@ def upload(file: UploadFile = File(...)):
     return {"id": ident}
 
 
+class LinkImport(BaseModel):
+    url: str = Field(min_length=1, max_length=8192)
+
+
+@app.post('/api/videos/import', status_code=202)
+def import_video(payload: LinkImport):
+    # Only syntax/literal-IP checks here. DNS and network I/O run in the worker.
+    try:
+        url = validate_url(payload.url.strip())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    ident = uuid.uuid4().hex
+    with db() as c:
+        c.execute("INSERT INTO videos(id,name,path,duration,status,translation_language,source_url) VALUES (?,?,?,0,'queued',?,?)",
+                  (ident, 'Imported video.mp4', str(DATA / f'{ident}.mp4'), DEFAULT_TRANSLATION_LANGUAGE, url))
+    tasks.put((ident, False))
+    return {'id':ident, 'status':'queued'}
+
+
 @app.get("/api/videos/{ident}")
 def detail(ident: str):
     video = get_video(ident)
-    video.pop('path')
+    video['media_ready'] = Path(video.pop('path')).is_file()
+    video.pop('source_url', None)  # Signed URLs may contain access tokens.
     return dict(video, segments=segments_for(ident))
 
 
 @app.get("/api/videos/{ident}/media")
 def media(ident: str):
-    return FileResponse(get_video(ident)['path'], media_type="video/mp4")
+    path = get_video(ident)['path']
+    if not Path(path).is_file():
+        raise HTTPException(409, 'The video is not available yet. Wait for the download or retry processing.')
+    return FileResponse(path, media_type="video/mp4")
 
 
 @app.post("/api/videos/{ident}/retry")
@@ -333,7 +377,7 @@ def retry(ident: str, translation_only: bool = False):
     if translation_only and not segments_for(ident):
         raise HTTPException(409, "The transcript is not available yet.")
     with db() as c:
-        changed = c.execute("UPDATE videos SET status='queued', error='' WHERE id=? AND status NOT IN ('queued','extracting','transcribing','translating')", (ident,)).rowcount
+        changed = c.execute("UPDATE videos SET status='queued', error='' WHERE id=? AND status NOT IN ('queued','downloading','extracting','transcribing','translating')", (ident,)).rowcount
     if not changed:
         raise HTTPException(409, "This video is still being processed.")
     tasks.put((ident, translation_only))

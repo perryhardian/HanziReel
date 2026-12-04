@@ -1,4 +1,27 @@
-# Translation retry fix verification
+# Paste Video Link verification
+
+Verified on December 4, 2026 (Asia/Jakarta).
+
+| Check | Result |
+| --- | --- |
+| Backend suite | **84 passed**, no skips |
+| Frontend suite | **4 passed** |
+| Chrome browser suite | **6 passed** |
+| TypeScript / Vite production build | Passed |
+| Existing multipart MP4 upload | Existing real-media validation/extraction + mocked-model regression still passes |
+| Live public HTTPS Mandarin MP4 → download → Faster-Whisper → Qwen English translation → export | Passed with installed local models |
+
+The live test imported `https://raw.githubusercontent.com/tianshunhan/PMMTalk/main/videos/chinese.mp4`, a public 2,334,370-byte, 7.408-second research demo from [PMMTalk by Tianshun Han et al.](https://github.com/tianshunhan/PMMTalk). The source media is not bundled or committed; refer to the upstream repository and its license for reuse. The endpoint returned HTTP 202 immediately. Saved job `3d041134d95845808b12a94a90df349f` completed using Faster-Whisper `small` on CPU/int8 and installed `qwen3:4b-instruct-2507-q4_K_M`, producing one Mandarin segment (0–7,000 ms), tone-marked pinyin, and a non-empty English translation.
+
+The job reached `ready`; media Range access returned HTTP 206, English SRT had one cue, TXT identified `English (en)`, and temporary WAV/partial files were removed. The saved result was also reopened in Chrome against the real backend: Mandarin/pinyin/English rendered, video time advanced after clicking the segment, its active highlight followed playback, and English SRT downloaded without browser errors. The final downloader was separately retested with a query-string version of the public URL, absolute socket deadline, and protocol-restricted FFprobe; it downloaded all 2,334,370 bytes and validated the same 7.408-second media. This verifies the complete integration with real local models, not ASR or translation quality: the small-model transcript has imperfect word recognition and can be corrected through the existing editor. Polling observed queued/extracting/transcribing/translating/ready; the short download completed between polls. Downloading-before-extraction is explicitly asserted in the worker integration test and exercised in the browser fixture.
+
+Targeted tests cover literal internal IPv4/IPv6, IPv4-mapped/transition ranges, obfuscated loopback DNS, mixed public/private DNS answers, redirects to internal addresses, redirects whose DNS changes to an internal target, HTTPS-to-HTTP redirects, redirect limits, query preservation and extensionless MP4 content. A socket-level test checks that the connection uses the vetted IP and original TLS hostname. Tests also cover interrupted streams, declared/actual oversize, incomplete downloads, HTML/playlist/invalid media, total-deadline interruption of stalled headers, partial-file removal, restart interruption, and successful download retry on the same job. Media validation/extraction use real FFprobe/FFmpeg in the integration test; ASR/Ollama are mocked there to assert deterministic Hanzi/pinyin/English timestamps, range playback, exports, and correction protection independently of the live test.
+
+The browser suite verifies Paste Video Link submission, disabling duplicate requests, the Downloading placeholder, transition to the existing player/transcript, playback highlighting, processing retry, English rejection messages with upload still available, and mobile layout. Existing demo replay/export and English/Indonesian editing tests still pass. Backend and Vite were run locally at ports 8000 and 5174; FFmpeg/FFprobe paths were set to the installed npm dev binaries for this session because the executables were not on PATH. These paths must be configured in `backend/.env` on a new laptop as documented in README.
+
+The ignored `data/link-import-live-result.json` records the live model result. No source video, model, database, signed URL, or local report is committed. Network/provider availability, authentication-protected links, and model accuracy across other clips are not guaranteed. Frontend screenshots under `artifacts/` were regenerated for the new link form. No dependency changes were required.
+
+## Previous translation retry fix verification
 
 ## Revalidation on December 4, 2026
 
