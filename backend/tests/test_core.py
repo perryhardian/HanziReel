@@ -1,5 +1,6 @@
 import pytest
-from app.core import validate_translations, export_segments, ruby_units, translation_prompt
+from app.core import (validate_translations, validate_single_translation,
+                      export_segments, ruby_units, translation_prompt)
 
 
 def test_ids_are_mapped_not_zipped():
@@ -37,3 +38,18 @@ def test_translation_targets_and_export_labels():
     row = {'start_ms':0, 'end_ms':1000, 'hanzi':'你好', 'units':ruby_units('你好'), 'translation_id':'Hello'}
     assert export_segments([row], 'txt').startswith('Translation language: English (en)')
     assert export_segments([dict(row, translation_id='Halo')], 'txt', 'id').startswith('Translation language: Indonesian (id)')
+
+
+@pytest.mark.parametrize('value', [None, [], 'Hello', {}, {'translation':''},
+    {'translation':'  '}, {'translation':None}, {'translation':['Hello']},
+    {'translation':'Hello', 'id':99}, {'translations':[{'id':1,'text':'Hello'}]}])
+def test_single_translation_rejects_malformed_output(value):
+    with pytest.raises(ValueError):
+        validate_single_translation(value)
+
+
+def test_single_translation_has_no_model_id():
+    assert validate_single_translation({'translation':' Hello '}) == 'Hello'
+    prompt = translation_prompt('en', single=True)
+    assert 'one non-empty translation' in prompt
+    assert 'Do not return an ID' in prompt

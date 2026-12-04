@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
-from .core import (ruby_units, validate_translations, export_segments,
+from .core import (ruby_units, validate_translations, validate_single_translation, export_segments,
                    DEFAULT_TRANSLATION_LANGUAGE, translation_prompt)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -116,40 +116,102 @@ def probe(path):
     return duration
 
 
-def translation_error_message():
-    return (f"Translation is incomplete. Start Ollama and run `ollama pull {MODEL}`, "
-            "then retry translation. Hanzi and pinyin remain available.")
+def translation_error_message(reason='incomplete'):
+    messages = {
+        'incomplete': 'Translation is incomplete. Retry the remaining segments.',
+        'validation': ('Ollama responded, but the translation response could not be validated, '
+                       'even after trying smaller batches. Retry the remaining segments.'),
+        'connection': f'Cannot connect to Ollama at {OLLAMA}. Start Ollama, then retry translation.',
+        'missing_model': f'The Ollama model {MODEL} is not available. Run `ollama pull {MODEL}`, then retry translation.',
+        'timeout': 'Ollama translation timed out. Check the model load and retry the remaining segments.',
+        'service': 'Ollama returned a service error. Check the backend log and retry the remaining segments.',
+    }
+    return messages[reason] + ' Hanzi and pinyin remain available.'
+
+
+class InvalidTranslationResponse(ValueError):
+    pass
+
+
+def request_translations(batch, language):
+    single = len(batch) == 1
+    # A single request contains no model-controlled ID: Python owns that mapping.
+    content = {'text': batch[0]['hanzi']} if single else [{'id': s['id'], 'text': s['hanzi']} for s in batch]
+    with httpx.Client(timeout=180) as client:
+        response = client.post(f"{OLLAMA}/api/chat", json={
+            'model': MODEL, 'stream': False, 'format': 'json', 'think': False,
+            'options': {'temperature': 0, 'num_predict': 512 if single else 2048},
+            'messages': [
+                {'role': 'system', 'content': translation_prompt(language, single=single)},
+                {'role': 'user', 'content': json.dumps(content, ensure_ascii=False)}]})
+        response.raise_for_status()
+        try:
+            value = json.loads(response.json()['message']['content'])
+            if single:
+                return {batch[0]['id']: validate_single_translation(value)}
+            return validate_translations(value, [s['id'] for s in batch])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise InvalidTranslationResponse(str(exc)) from exc
 
 
 def translate(ident):
     language = get_video(ident)['translation_language']
     failures = []
     pending = [s for s in segments_for(ident) if s['translation_state'] in ('pending', 'failed', 'stale')]
+
+    def fail(batch, reason):
+        failures.append(reason)
+        with db() as c:
+            for s in batch:
+                c.execute("UPDATE segments SET translation_state='failed' WHERE id=? AND revision=? AND translation_state IN ('pending','failed','stale')", (s['id'], s['revision']))
+
+    def translate_batch(batch):
+        # An edit during an earlier request wins, including during fallback.
+        with db() as c:
+            current = {r['id']: r for r in c.execute('SELECT id,revision,translation_state FROM segments WHERE video_id=?', (ident,))}
+        batch = [s for s in batch if current[s['id']]['revision'] == s['revision']
+                 and current[s['id']]['translation_state'] in ('pending', 'failed', 'stale')]
+        if not batch:
+            return
+        # Each batch is attempted once; only singletons get one extra validation
+        # attempt. A fully invalid 8-row tree is bounded to 23 requests total.
+        for attempt in range(2 if len(batch) == 1 else 1):
+            try:
+                values = request_translations(batch, language)
+            except InvalidTranslationResponse:
+                log.warning('Translation response validation failed for segment IDs %s', [s['id'] for s in batch])
+                if len(batch) > 1:
+                    middle = len(batch) // 2
+                    translate_batch(batch[:middle])
+                    translate_batch(batch[middle:])
+                    return
+                if attempt == 0:
+                    continue
+                fail(batch, 'validation')
+                return
+            except httpx.TimeoutException:
+                log.exception('Ollama request timed out')
+                fail(batch, 'timeout')
+                return
+            except httpx.HTTPStatusError as exc:
+                log.exception('Ollama service error')
+                fail(batch, 'missing_model' if exc.response.status_code == 404 else 'service')
+                return
+            except httpx.RequestError:
+                log.exception('Cannot connect to Ollama')
+                fail(batch, 'connection')
+                return
+            with db() as c:
+                for s in batch:
+                    # Save each validated child immediately; siblings may fail.
+                    c.execute("UPDATE segments SET translation_id=?, translation_state='ready' WHERE id=? AND revision=? AND translation_state IN ('pending','failed','stale')", (values[s['id']], s['id'], s['revision']))
+            return
+
     for offset in range(0, len(pending), 8):
-        batch = pending[offset:offset + 8]
-        try:
-            with httpx.Client(timeout=180) as client:
-                response = client.post(f"{OLLAMA}/api/chat", json={
-                    "model": MODEL, "stream": False, "format": "json",
-                    "options": {"temperature": 0},
-                    "messages": [
-                        {"role": "system", "content": translation_prompt(language)},
-                        {"role": "user", "content": json.dumps([{"id": s['id'], "text": s['hanzi']} for s in batch], ensure_ascii=False)}]})
-                response.raise_for_status()
-                values = validate_translations(json.loads(response.json()['message']['content']), [s['id'] for s in batch])
-            with db() as c:
-                for s in batch:
-                    # An edit made while Ollama was working must win.
-                    c.execute("UPDATE segments SET translation_id=?, translation_state='ready' WHERE id=? AND revision=? AND translation_state!='edited'", (values[s['id']], s['id'], s['revision']))
-        except Exception:
-            log.exception("Translation batch failed")
-            failures.append(offset)
-            with db() as c:
-                for s in batch:
-                    c.execute("UPDATE segments SET translation_state='failed' WHERE id=? AND revision=? AND translation_state!='edited'", (s['id'], s['revision']))
+        translate_batch(pending[offset:offset + 8])
     remaining = any(s['translation_state'] in ('pending', 'failed', 'stale') for s in segments_for(ident))
-    status(ident, "translation_error" if failures or remaining else "ready",
-           translation_error_message() if failures or remaining else "")
+    message = ' '.join(translation_error_message(reason) for reason in dict.fromkeys(failures)) if failures else translation_error_message()
+    status(ident, 'translation_error' if remaining else 'ready', message if remaining else '')
 
 
 def process(ident, only_translation):

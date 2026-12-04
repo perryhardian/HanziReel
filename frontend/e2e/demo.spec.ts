@@ -62,6 +62,7 @@ for(const [language,name,text] of [['en','English','Hello'],['id','Indonesian','
     });
     await page.goto('/');
     await page.getByLabel('Your videos').selectOption('saved');
+    await expect(page.getByRole('heading',{name:'saved.mp4',exact:true})).toBeVisible();
     await expect(page.locator('.column-labels')).toContainText(`${name} translation`);
     await expect(page.locator('.translation')).toHaveAttribute('lang',language);
     if(language==='id') await expect(page.getByText(/Retries keep Indonesian/)).toBeVisible();

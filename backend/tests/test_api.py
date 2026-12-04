@@ -64,14 +64,16 @@ def test_ollama_unavailable_keeps_transcript_and_marks_failure(client, monkeypat
     assert v['status'] == 'translation_error'
     assert v['segments'][0]['hanzi'] == '你好'
     assert v['segments'][0]['translation_state'] == 'failed'
-    assert 'ollama pull' in v['error']
+    assert 'Cannot connect to Ollama' in v['error']
+    assert 'Start Ollama' in v['error']
+    assert 'could not be validated' not in v['error']
 
 
 def test_edit_during_translation_wins(client, monkeypatch):
     ident = seed(client)
     def post(*args, **kwargs):
         client.patch(f'/api/videos/test/segments/{ident}', json={'hanzi':'再见','translation_id':'Goodbye'})
-        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'message': {'content': json.dumps({'translations':[{'id':ident,'text':'Hello'}]})}})
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'message': {'content': json.dumps({'translation':'Hello'})}})
     fake=Mock()
     fake.__enter__=Mock(return_value=SimpleNamespace(post=post))
     fake.__exit__=Mock(return_value=False)
@@ -95,9 +97,10 @@ def test_failed_batch_retains_success_and_retry_only_missing(client, monkeypatch
     calls=[]
     def post(*args, **kwargs):
         batch=json.loads(kwargs['json']['messages'][-1]['content'])
+        if isinstance(batch, dict):
+            calls.append(['single'])
+            raise httpx.ConnectError('failed last segment')
         calls.append([s['id'] for s in batch])
-        if len(batch)==1:
-            raise httpx.ConnectError('failed last batch')
         data={'translations':[{'id':s['id'],'text':'Hello'} for s in reversed(batch)]}
         return SimpleNamespace(raise_for_status=lambda:None,json=lambda:{'message':{'content':json.dumps(data)}})
     fake=Mock()
@@ -110,7 +113,7 @@ def test_failed_batch_retains_success_and_retry_only_missing(client, monkeypatch
     assert rows[-1]['translation_state']=='failed'
     calls.clear()
     m.translate('test')
-    assert calls==[[rows[-1]['id']]]
+    assert calls==[['single']]
 
 
 def test_upload_and_processing_real_media_with_fake_asr(client, monkeypatch):
@@ -207,8 +210,8 @@ def test_legacy_migration_preserves_text_edits_and_retry_language(tmp_path, monk
         payload = kwargs['json']
         requests.append(payload)
         batch = json.loads(payload['messages'][-1]['content'])
-        assert [s['id'] for s in batch] == [before[-1]['id']]
-        content = json.dumps({'translations': [{'id': batch[0]['id'], 'text': 'Sampai jumpa'}]})
+        assert batch == {'text': '再见'}
+        content = json.dumps({'translation': 'Sampai jumpa'})
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'message': {'content': content}})
     fake = Mock()
     fake.__enter__ = Mock(return_value=SimpleNamespace(post=post))
@@ -241,8 +244,8 @@ def test_new_job_retry_keeps_english_and_manual_edits(client, monkeypatch):
         payload = kwargs['json']
         requests.append(payload)
         batch = json.loads(payload['messages'][-1]['content'])
-        assert len(batch) == 1 and batch[0]['text'] == '再见'
-        content = json.dumps({'translations': [{'id': batch[0]['id'], 'text': 'Goodbye'}]})
+        assert batch == {'text': '再见'}
+        content = json.dumps({'translation': 'Goodbye'})
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'message': {'content': content}})
     fake = Mock()
     fake.__enter__ = Mock(return_value=SimpleNamespace(post=post))
